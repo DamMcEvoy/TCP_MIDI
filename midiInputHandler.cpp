@@ -1,12 +1,10 @@
 /*
-MidiOutputHandler is intentionally narrow: it owns libremidi::midi_in, 
+MidiInputHandler is intentionally narrow: it owns libremidi::midi_in, 
 tracks whether the input port is open, 
 and exposes a Inpu callback for the scheduler to use. 
 That keeps playout device I/O out of both the transport layer and the timing layer.
 */
-
 #include "midiInputHandler.h"
-
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -18,7 +16,10 @@ MidiInputHandler::MidiInputHandler()
       messageReceivedCallback_(nullptr),
       clockCallback_(nullptr),
       midiIn_(nullptr) {
+    config_.ignore_timing = false;
+    
     config_.on_message = [this](const libremidi::message& msg) {
+        const auto capturedAt = std::chrono::steady_clock::now();
         if (msg.bytes.empty()) {
             return;
         }
@@ -28,7 +29,7 @@ MidiInputHandler::MidiInputHandler()
         }
 
         if (inputCallback_) {
-            inputCallback_(msg.bytes);
+            inputCallback_(msg.bytes, capturedAt);
         }
 
         if (messageReceivedCallback_) {

@@ -1,7 +1,9 @@
 #include "transportClient.h"
 #include <arpa/inet.h>
 #include <csignal>
+#include <cerrno>
 #include <cstring>
+#include <sstream>
 #include <iostream>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -11,8 +13,8 @@
 #include <unistd.h>
 #include <chrono>
 #include <cstdint>
-#include <cerrno>
 #include "recoveryJournal.h"
+#include "ClientLog.h"
 
 namespace {
 constexpr uint32_t kMidiFrameMagic = 0x4D494449;
@@ -21,6 +23,9 @@ constexpr uint16_t kMidiFrameHeaderSize = 24;
 constexpr uint32_t kMaxFrameSize = 4096;
 
 const char* packetKindString(uint16_t flags) {
+    if ((flags & MidiFrameFlags::Rtp) != 0) {
+        return flags == MidiFrameFlags::Rtp ? "rtp" : "rtp+other-flags";
+    }
     const bool hasRawMidi = (flags & MidiFrameFlags::RawMidi) != 0;
     const bool hasJrClock = (flags & MidiFrameFlags::JrClock) != 0;
     const bool hasRecoveryJournal = (flags & MidiFrameFlags::RecoveryJournal) != 0;
@@ -101,7 +106,7 @@ bool TransportClient::createSocketAndConnect() {
         return false;
     }
 
-    setSocketRecvTimeout(100);
+    setSocketRecvTimeout(2500);
     return true;
 }
 
@@ -209,13 +214,110 @@ bool TransportClient::isConnected() const {
     return connected_.load();
 }
 
-bool TransportClient::sendMidiMessage(const libremidi::midi_bytes& midiMessage) {
+bool TransportClient::sendMidiMessage(
+    const libremidi::midi_bytes& midiMessage) {
     if (!connected_.load() || midiMessage.empty()) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(sendMutex_);
     return writeAll(midiMessage.data(), midiMessage.size());
+}
+
+bool TransportClient::sendRtpPacket(
+    const std::vector<unsigned char>& rtpPacket) {
+
+    const bool traceTx =
+        ClientLog::enabled(ClientLog::Tag::Tx);
+
+    using Clock = std::chrono::steady_clock;
+
+    const auto entryTime =
+        traceTx ? Clock::now() : Clock::time_point{};
+
+    if (!connected_.load() || rtpPacket.empty()) {
+        return false;
+    }
+
+    if (rtpPacket.size() > 0xFFFFFFFFULL) {
+        return false;
+    }
+
+    const auto length =
+        static_cast<std::uint32_t>(rtpPacket.size());
+
+    const unsigned char prefix[4] = {
+        static_cast<unsigned char>((length >> 24) & 0xFFu),
+        static_cast<unsigned char>((length >> 16) & 0xFFu),
+        static_cast<unsigned char>((length >> 8) & 0xFFu),
+        static_cast<unsigned char>(length & 0xFFu)
+    };
+
+    Clock::time_point lockAcquiredTime{};
+    Clock::time_point writeDoneTime{};
+    bool sentOk = false;
+
+    {
+        std::lock_guard<std::mutex> lock(sendMutex_);
+
+        if (traceTx) {
+            lockAcquiredTime = Clock::now();
+        }
+
+        sentOk =
+            writeAll(prefix, sizeof(prefix)) &&
+            writeAll(rtpPacket.data(), rtpPacket.size());
+
+        if (traceTx) {
+            writeDoneTime = Clock::now();
+        }
+    }
+
+    if (traceTx) {
+        const auto toNs = [](Clock::time_point time) {
+            return std::chrono::duration_cast<
+                std::chrono::nanoseconds>(
+                    time.time_since_epoch()).count();
+        };
+
+        const auto entryNs = toNs(entryTime);
+        const auto lockAcquiredNs = toNs(lockAcquiredTime);
+        const auto writeDoneNs = toNs(writeDoneTime);
+
+        const bool hasRtpIdentity =
+            rtpPacket.size() >= 12;
+
+        std::ostringstream diagnostic;
+        diagnostic
+            << "[TX]"
+            << " rtpBytes=" << rtpPacket.size()
+            << " hasRtpIdentity="
+            << (hasRtpIdentity ? 1 : 0);
+
+        if (hasRtpIdentity) {
+            diagnostic
+                << " ssrc=" << readBe32(rtpPacket.data() + 8)
+                << " rtpSeq=" << readBe16(rtpPacket.data() + 2)
+                << " rtpTs=" << readBe32(rtpPacket.data() + 4);
+        }
+
+        diagnostic
+            << " entryLocalNs=" << entryNs
+            << " lockAcquiredLocalNs=" << lockAcquiredNs
+            << " writeDoneLocalNs=" << writeDoneNs
+            << " entryToLockNs="
+            << (lockAcquiredNs - entryNs)
+            << " writeNs="
+            << (writeDoneNs - lockAcquiredNs)
+            << " totalNs="
+            << (writeDoneNs - entryNs)
+            << " sendReturnedSuccess="
+            << (sentOk ? 1 : 0);
+
+        std::cerr << diagnostic.str() << '\n';
+    }
+
+    return sentOk;
 }
 
 void TransportClient::setReceiveCallback(ReceiveCallback callback) {
@@ -261,7 +363,7 @@ void TransportClient::receiveLoop() {
         uint8_t lengthBytes[4];
         if (!readExact(lengthBytes, sizeof(lengthBytes))) break;
         const uint32_t totalLength = readBe32(lengthBytes);
-        std::cerr << "[TransportClient] Length prefix totalLength=" << totalLength << std::endl;
+        //std::cerr << "[TransportClient] Length prefix totalLength=" << totalLength << std::endl;
         if (totalLength < kMidiFrameHeaderSize || totalLength > kMaxFrameSize) {
             std::cerr << "[TransportClient] Invalid frame length: " << totalLength << std::endl;
             connected_ = false;
@@ -302,9 +404,11 @@ void TransportClient::receiveLoop() {
             const bool isJrClockOnly =
                 ((flags & MidiFrameFlags::JrClock) != 0) &&
                 ((flags & MidiFrameFlags::RawMidi) == 0) &&
-                ((flags & MidiFrameFlags::RecoveryJournal) == 0);
+                ((flags & MidiFrameFlags::RecoveryJournal) == 0) && 
+                ((flags & MidiFrameFlags::Rtp) == 0);
 
-            if (!isJrClockOnly) {
+            if (!isJrClockOnly
+                && ClientLog::enabled(ClientLog::Tag::Verbose)) {
                 std::cerr << "[TransportClient] Non-contiguous server sequence on this client stream. "
                           << "expected=" << expected
                           << " current=" << sequence
@@ -329,7 +433,49 @@ void TransportClient::receiveLoop() {
         const bool hasJrClock = (flags & MidiFrameFlags::JrClock) != 0;
         const bool hasRecoveryJournal = (flags & MidiFrameFlags::RecoveryJournal) != 0;
 
-        if (hasJrClock && !hasRawMidi && !hasRecoveryJournal) {
+        if ((flags & MidiFrameFlags::Rtp) != 0) {
+            // Support only the RTP-only frame emitted by the server.
+            if (flags != MidiFrameFlags::Rtp) {
+                std::cerr
+                    << "[TransportClient] Unsupported RTP frame flags=0x"
+                    << std::hex << flags << std::dec << std::endl;
+                connected_ = false;
+                recvRunning_ = false;
+                break;
+            }
+
+            constexpr std::size_t rtpHeaderSize = 12;
+
+            if (payloadBytes <= rtpHeaderSize) {
+                std::cerr
+                    << "[TransportClient] RTP payload too short."
+                    << std::endl;
+                connected_ = false;
+                recvRunning_ = false;
+                break;
+            }
+
+            // Current wrapper: V=2, P=0, X=0, CC=0, M=0, PT=96.
+            if (payload[0] != 0x80u || payload[1] != 96u) {
+                std::cerr
+                    << "[TransportClient] Unsupported RTP header."
+                    << std::endl;
+                connected_ = false;
+                recvRunning_ = false;
+                break;
+            }
+
+            event.sourceSequence = readBe16(payload + 2);
+            event.sourceTimestampTicks = readBe32(payload + 4);
+            event.sourceSsrc = readBe32(payload + 8);
+
+            event.midiMessage.assign(
+                payload + rtpHeaderSize,
+                payload + payloadBytes);
+
+            event.hasSourceTiming = true;
+
+        } else if (hasJrClock && !hasRawMidi && !hasRecoveryJournal) {
             event.midiMessage.assign(payload, payload + payloadBytes);
 
             if (payloadBytes >= 14) {
@@ -385,6 +531,27 @@ void TransportClient::receiveLoop() {
 
             auto decoded = RecoveryJournal::decode(event.journalBytes);
             if (decoded.ok) {
+                const bool sequenceMatches =
+                    decoded.snapshot.sequenceBase == sequence;
+
+                // Log a few successful checks, but every mismatch.
+                static unsigned int matchingChecksLogged = 0;
+
+                if (!sequenceMatches || matchingChecksLogged < 5) {
+                    std::cerr
+                        << "[TransportClient] Journal sequence check"
+                        << " frameSeq=" << sequence
+                        << " journalSequenceBase="
+                        << decoded.snapshot.sequenceBase
+                        << " result="
+                        << (sequenceMatches ? "MATCH" : "MISMATCH")
+                        << std::endl;
+
+                    if (sequenceMatches) {
+                        ++matchingChecksLogged;
+                    }
+                }
+
                 RecoveryJournal::applyToEvent(decoded.snapshot, event);
             } else {
                 std::cerr << "[TransportClient] Recovery journal decode failed for seq="
@@ -403,7 +570,10 @@ void TransportClient::receiveLoop() {
         }
 
         const char* kind = packetKindString(flags);
-        if (std::strcmp(kind, "jr-only") != 0) {
+
+        if (std::strcmp(kind, "jr-only") != 0
+            && ClientLog::enabled(ClientLog::Tag::Verbose))
+        {
             std::cerr << "[TransportClient] RX seq=" << sequence
                       << " flags=0x" << std::hex << flags << std::dec
                       << " kind=" << kind
@@ -415,6 +585,7 @@ void TransportClient::receiveLoop() {
         }
 
         ReceiveCallback callback;
+        
         {
             std::lock_guard<std::mutex> lock(callbackMutex_);
             callback = receiveCallback_;
@@ -431,37 +602,56 @@ void TransportClient::receiveLoop() {
     }
 }
 
-bool TransportClient::readExact(uint8_t* dest, std::size_t bytesToRead) {
+bool TransportClient::readExact(uint8_t* dest,
+                                std::size_t bytesToRead) {
     std::size_t totalRead = 0;
 
-    while (recvRunning_.load() && connected_.load() && totalRead < bytesToRead) {
-        errno = 0;  // ADDED: clear the previous operating-system error
+    while (recvRunning_.load() &&
+           connected_.load() &&
+           totalRead < bytesToRead) {
+        ERR_clear_error();
+        errno = 0;
 
         const int bytesRead = SSL_read(
             ssl_,
             dest + totalRead,
             static_cast<int>(bytesToRead - totalRead));
 
-        const int savedErrno = errno;  // ADDED: capture immediately after SSL_read
+        const int savedErrno = errno;
 
         if (bytesRead > 0) {
             totalRead += static_cast<std::size_t>(bytesRead);
             continue;
         }
 
-        const int err = SSL_get_error(ssl_, bytesRead);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        const int sslError = SSL_get_error(ssl_, bytesRead);
+
+        if (sslError == SSL_ERROR_WANT_READ ||
+            sslError == SSL_ERROR_WANT_WRITE) {
             continue;
         }
 
-        std::cerr << "[TransportClient] readExact failed"
-                  << " bytesToRead=" << bytesToRead
-                  << " totalRead=" << totalRead
-                  << " bytesRead=" << bytesRead
-                  << " sslErr=" << err
-                  << " errno=" << savedErrno                    // ADDED
-                  << " errnoText=" << std::strerror(savedErrno) // ADDED
-                  << std::endl;
+        std::ostringstream diagnostic;
+        diagnostic << "[TransportClient] readExact failed"
+                   << " bytesToRead=" << bytesToRead
+                   << " totalRead=" << totalRead
+                   << " bytesRead=" << bytesRead
+                   << " sslErr=" << sslError
+                   << " errno=" << savedErrno
+                   << " errnoText="
+                   << (savedErrno != 0
+                           ? std::strerror(savedErrno)
+                           : "none");
+
+        unsigned long errorCode = 0;
+        while ((errorCode = ERR_get_error()) != 0) {
+            char errorText[256];
+            ERR_error_string_n(errorCode, errorText,
+                               sizeof(errorText));
+            diagnostic << " opensslError=" << errorText;
+        }
+
+        std::cerr << diagnostic.str() << std::endl;
 
         connected_ = false;
         recvRunning_ = false;

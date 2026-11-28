@@ -1,4 +1,6 @@
 #include "AppController.h"
+#include "timeSync.h"
+#include "ClientLog.h"
 #include "clockState.h"
 #include <iostream>
 #include <sstream>
@@ -22,7 +24,10 @@ bool AppController::initialize() {
     transportClient_ = std::make_unique<TransportClient>(serverIp_, serverPort_);
     timeSync_ = std::make_unique<TimeSync>();
     clockState_ = std::make_unique<ClockState>();
-    receiveScheduler_ = std::make_unique<ReceiveScheduler>(*timeSync_, *clockState_);
+    receiveScheduler_ = std::make_unique<ReceiveScheduler>(
+    *timeSync_,
+    *clockState_,
+    std::chrono::nanoseconds(kOutputLeadNs));
     midiInputHandler_ = std::make_unique<MidiInputHandler>();
     midiOutputHandler_ = std::make_unique<MidiOutputHandler>();
 
@@ -85,6 +90,14 @@ bool AppController::connect() {
     }
 
     std::cout << "Client ID: " << clientId << std::endl;
+
+    transportClient_->setReceiveCallback([this](const TimedMidiEvent& event) {
+        if (timeSync_ && event.hasJrClock) {
+            timeSync_->updateJrClock(event.jrServerClockNs, event.jrFreqPpm);
+        }
+    });
+
+
     return true;
 }
 
@@ -101,6 +114,15 @@ void AppController::disconnect() {
 
 bool AppController::isConnected() const {
     return transportClient_ && transportClient_->isConnected();
+}
+
+std::size_t AppController::jrWindowSamples() const {
+    return timeSync_ ? timeSync_->jrWindowSamples() : 0;
+}
+
+bool AppController::isReadyToStart() const {
+    return isConnected() &&
+           jrWindowSamples() >= TimeSync::kJrOffsetWindowSamples;
 }
 
 std::vector<std::string> AppController::getInputPortNames() const {
@@ -210,14 +232,21 @@ void AppController::wireCallbacks() {
         return;
     }
 
-    midiInputHandler_->setInputCallback([this](const libremidi::midi_bytes& midiMessage) {
+    midiInputHandler_->setInputCallback(
+    [this](const libremidi::midi_bytes& midiMessage,
+           std::chrono::steady_clock::time_point capturedAt) {
         if (!transportClient_ || !transportClient_->isConnected()) {
             std::cerr << "[AppController] Cannot send MIDI, transport disconnected." << std::endl;
             return;
         }
 
-        if (!transportClient_->sendMidiMessage(midiMessage)) {
-            std::cerr << "[AppController] Failed to send MIDI message to transport." << std::endl;
+        auto rtpPacket = rtpWrapper_.wrap(
+        std::span<const unsigned char>(
+            midiMessage.data(), midiMessage.size()),
+        capturedAt);
+
+        if (!transportClient_->sendRtpPacket(rtpPacket)) {
+            std::cerr << "[AppController] Failed to send RTP packet to transport." << std::endl;
         }
     });
 
@@ -254,45 +283,103 @@ void AppController::wireCallbacks() {
     callbacksWired_ = true;
 }
 
-void AppController::sendScheduledMidi(const ScheduledMidiMessage& scheduled) {
+void AppController::sendScheduledMidi(
+    const ScheduledMidiMessage& scheduled) {
     if (!midiOutputHandler_) {
         return;
     }
 
+    const bool traceF8 =
+        scheduled.midiMessage.size() == 1 &&
+        scheduled.midiMessage[0] == 0xF8 &&
+        ClientLog::enabled(ClientLog::Tag::Output);
+
     const auto targetSendTime =
         scheduled.playAt - std::chrono::nanoseconds(kOutputLeadNs);
 
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
 
     if (now < targetSendTime) {
         const auto remaining =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(targetSendTime - now);
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                targetSendTime - now);
 
         if (remaining > std::chrono::microseconds(200)) {
-            std::this_thread::sleep_until(targetSendTime - std::chrono::microseconds(100));
+            std::this_thread::sleep_until(
+                targetSendTime - std::chrono::microseconds(100));
         }
 
         while (std::chrono::steady_clock::now() < targetSendTime) {
         }
     }
 
-    now = std::chrono::steady_clock::now();
+    if (ClientLog::enabled(ClientLog::Tag::Verbose)) {
+        const auto logNow = std::chrono::steady_clock::now();
+        const auto sendDeltaNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                logNow - scheduled.playAt).count();
+        const auto leadAppliedNs = -sendDeltaNs;
 
-    const auto sendDeltaNs =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now - scheduled.playAt).count();
+        std::cerr
+            << "[AppController] Output send seq=" << scheduled.sequence
+            << " sendDeltaNs=" << sendDeltaNs
+            << " leadAppliedNs=" << leadAppliedNs
+            << " outputLeadNs=" << kOutputLeadNs
+            << " estimatedWaitNs=" << scheduled.estimatedWaitNs
+            << std::endl;
+    }
 
-    const auto leadAppliedNs =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(scheduled.playAt - now).count();
+    std::chrono::steady_clock::time_point apiCallTime{};
 
-    std::cerr << "[AppController] Output send seq=" << scheduled.sequence
-              << " sendDeltaNs=" << sendDeltaNs
-              << " leadAppliedNs=" << leadAppliedNs
-              << " outputLeadNs=" << kOutputLeadNs
-              << " estimatedWaitNs=" << scheduled.estimatedWaitNs
-              << std::endl;
+    const bool sent = midiOutputHandler_->sendMessage(
+        scheduled.midiMessage,
+        traceF8 ? &apiCallTime : nullptr);
 
-    if (!midiOutputHandler_->sendMessage(scheduled.midiMessage)) {
-        std::cerr << "[AppController] Failed to send MIDI message to output device." << std::endl;
+    if (traceF8) {
+        const bool apiCallRecorded =
+            apiCallTime != std::chrono::steady_clock::time_point{};
+
+        const auto toNs = [](auto timePoint) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                timePoint.time_since_epoch()).count();
+        };
+
+        std::cerr
+            << "[OUT F8]"
+            << " hasSourceTiming=" << scheduled.hasSourceTiming
+            << " ssrc=" << scheduled.sourceSsrc
+            << " rtpSeq=" << scheduled.sourceSequence
+            << " rtpTs=" << scheduled.sourceTimestampTicks
+            << " outerSeq=" << scheduled.sequence
+            << " playAtLocalNs=" << toNs(scheduled.playAt)
+            << " targetSendLocalNs=" << toNs(targetSendTime)
+            << " outputLeadNs=" << kOutputLeadNs
+            << " apiCallRecorded=" << apiCallRecorded
+            << " sendReturnedSuccess=" << sent;
+
+        if (apiCallRecorded) {
+            const auto targetErrorNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    apiCallTime - targetSendTime).count();
+
+            const auto playAtErrorNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    apiCallTime - scheduled.playAt).count();
+
+            std::cerr
+                << " apiCallLocalNs=" << toNs(apiCallTime)
+                << " targetErrorNs=" << targetErrorNs
+                << " playAtErrorNs=" << playAtErrorNs;
+        }
+
+        std::cerr << '\n';
+    }
+
+    if (!sent) {
+        std::cerr
+            << "[AppController] Failed to send MIDI message "
+               "to output device."
+            << std::endl;
     }
 }
 
@@ -357,6 +444,14 @@ void AppController::stopStreaming() {
     closeSelectedPorts();
     streaming_ = false;
     callbacksWired_ = false;
+
+    if (transportClient_ && transportClient_->isConnected()) {
+        transportClient_->setReceiveCallback([this](const TimedMidiEvent& event) {
+            if (timeSync_ && event.hasJrClock) {
+                timeSync_->updateJrClock(event.jrServerClockNs, event.jrFreqPpm);
+            }
+        });
+    }
 }
 
 bool AppController::isStreaming() const {

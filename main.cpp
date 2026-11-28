@@ -1,5 +1,6 @@
 #include "AppController.h"
 #include "GuiApp.h"
+#include "ClientLog.h"
 
 #include <iostream>
 

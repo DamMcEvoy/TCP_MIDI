@@ -1,16 +1,15 @@
-#include "midiOutputHandler.h"
-
 /*
 MidiOutputHandler is intentionally narrow: it owns libremidi::midi_out, 
 tracks whether the output port is open, 
 and exposes a simple sendMessage() method for the scheduler callback to use. 
 That keeps playout device I/O out of both the transport layer and the timing layer.
 */
-
+#include "midiOutputHandler.h"
 #include <iostream>
 #include <iomanip>
 #include <sstream>
 #include <utility>
+
 
 MidiOutputHandler::MidiOutputHandler()
     : open_(false),
@@ -72,18 +71,32 @@ bool MidiOutputHandler::isOpen() const {
     return open_;
 }
 
-bool MidiOutputHandler::sendMessage(const libremidi::midi_bytes& midiMessage) {
+bool MidiOutputHandler::sendMessage(
+    const libremidi::midi_bytes& midiMessage,
+    std::chrono::steady_clock::time_point* apiCallTime) {
+
+    // A default value means the send call was not reached.
+    if (apiCallTime) {
+        *apiCallTime = std::chrono::steady_clock::time_point{};
+    }
+
     if (!open_ || !midiOut_) {
-        std::cerr << "[MidiOutputHandler] Output port is not open." << std::endl;
+        std::cerr << "[MidiOutputHandler] Output port is not open."
+                  << std::endl;
         return false;
     }
 
     if (midiMessage.empty()) {
-        std::cerr << "[MidiOutputHandler] Ignoring empty MIDI message." << std::endl;
+        std::cerr << "[MidiOutputHandler] Ignoring empty MIDI message."
+                  << std::endl;
         return false;
     }
 
     try {
+        if (apiCallTime) {
+            *apiCallTime = std::chrono::steady_clock::now();
+        }
+
         midiOut_->send_message(midiMessage);
 
         if (messageSentCallback_) {

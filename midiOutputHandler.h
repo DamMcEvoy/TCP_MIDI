@@ -12,6 +12,7 @@ That keeps playout device I/O out of both the transport layer and the timing lay
 #include <memory>
 #include <string>
 #include <vector>
+#include <chrono>
 
 #include <libremidi/libremidi.hpp>
 
@@ -23,7 +24,9 @@ public:
     bool openPort(const libremidi::output_port& port);
     void closePort();
     bool isOpen() const;
-    bool sendMessage(const libremidi::midi_bytes& midiMessage);
+    bool sendMessage(
+        const libremidi::midi_bytes& midiMessage,
+        std::chrono::steady_clock::time_point* apiCallTime = nullptr);
     void setMessageSentCallback(std::function<void(const std::string&)> callback);
 
 private:

@@ -1,16 +1,23 @@
 #include "receiveScheduler.h"
+#include "ClientLog.h"
 #include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <utility>
+#include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr int64_t kDefaultJitterBufferNs = 80'000'000; // 80 ms
 }
 
-ReceiveScheduler::ReceiveScheduler(TimeSync& timeSync, ClockState& clockState)
+ReceiveScheduler::ReceiveScheduler(
+    TimeSync& timeSync,
+    ClockState& clockState,
+    std::chrono::nanoseconds outputLead)
     : timeSync_(timeSync),
       clockState_(clockState),
+      outputLead_(outputLead),
       outputCallback_(nullptr),
       running_(false) {}
 
@@ -48,6 +55,7 @@ void ReceiveScheduler::stop() {
 void ReceiveScheduler::reset() {
     std::lock_guard lock(mutex_);
     flushQueuedEventsLocked("reset");
+    sourceTiming_.clear();
     timeSync_.reset();
     lastRunningState_ = false;
     haveLastSongPosition_ = false;
@@ -94,17 +102,80 @@ void ReceiveScheduler::flushQueuedEventsLocked(const char* reason) {
     }
 }
 
+uint64_t ReceiveScheduler::mapSourceTimeToServerNsLocked(
+    const TimedMidiEvent& event) {
+    if (!event.hasSourceTiming) {
+        return event.serverTimestampNs;
+    }
+
+    // RTP_CLOCK_RATE is 1,000,000 ticks per second: 1 tick = 1000 ns.
+    constexpr uint64_t kNsPerSourceTick = 1000;
+
+    SourceTimingState& state = sourceTiming_[event.sourceSsrc];
+
+    if (!state.anchored) {
+        state.anchored = true;
+        state.lastTimestampTicks = event.sourceTimestampTicks;
+        state.elapsedSourceTicks = 0;
+        state.anchorServerTimestampNs = event.serverTimestampNs;
+        state.lastServerTimestampNs = event.serverTimestampNs;
+        return event.serverTimestampNs;
+    }
+
+    // Unsigned subtraction handles 32-bit wrap; the signed cast detects backward steps.
+    constexpr int64_t kTickWrap = 4'294'967'296LL;
+
+    const uint32_t rawDeltaTicks =
+        event.sourceTimestampTicks - state.lastTimestampTicks;
+
+    const int64_t serverDeltaTicks =
+        (static_cast<int64_t>(event.serverTimestampNs) -
+         static_cast<int64_t>(state.lastServerTimestampNs)) / 1000;
+
+    const int64_t wraps = std::llround(
+        (static_cast<double>(serverDeltaTicks) -
+         static_cast<double>(rawDeltaTicks)) /
+        static_cast<double>(kTickWrap));
+
+    const int64_t deltaTicks =
+        static_cast<int64_t>(rawDeltaTicks) + wraps * kTickWrap;
+
+    if (deltaTicks < 0) {
+        std::cerr << "[ReceiveScheduler] Source timestamp moved backward. Re-anchoring ssrc="
+                  << event.sourceSsrc << std::endl;
+        state.lastTimestampTicks = event.sourceTimestampTicks;
+        state.lastServerTimestampNs = event.serverTimestampNs;
+        state.elapsedSourceTicks = 0;
+        state.anchorServerTimestampNs = event.serverTimestampNs;
+        state.deadlineValid = false;
+        return event.serverTimestampNs;
+    }
+
+    state.lastTimestampTicks = event.sourceTimestampTicks;
+    state.lastServerTimestampNs = event.serverTimestampNs;
+    state.elapsedSourceTicks += static_cast<uint64_t>(deltaTicks);
+
+    return state.anchorServerTimestampNs +
+           state.elapsedSourceTicks * kNsPerSourceTick;
+}
+
 void ReceiveScheduler::enqueue(const TimedMidiEvent& event) {
     if (event.hasJrClock) {
-        if (event.midiMessage.empty()) {
+        if (event.midiMessage.empty() && ClientLog::enabled(ClientLog::Tag::Verbose))  {
             std::cerr << "[ReceiveScheduler] Received JR timing event with no MIDI payload." << std::endl;
         }
         return;
     }
 
+    if (event.midiMessage.empty()) {
+        return;
+    }
+
     const auto snap = clockState_.snapshot();
+    uint64_t schedulingTimestampNs = event.serverTimestampNs;
 
     {
+
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (shouldFlushForTransportJump(snap)) {
@@ -120,57 +191,118 @@ void ReceiveScheduler::enqueue(const TimedMidiEvent& event) {
             haveLastSongPosition_ = true;
             lastSongPosition_ = snap.songPositionBeats;
         }
+
+        schedulingTimestampNs = mapSourceTimeToServerNsLocked(event);
     }
 
-    std::chrono::steady_clock::time_point playAt;
-    int64_t jrOffsetNs = 0;
+    constexpr auto kMaxFreshJrAge =
+    std::chrono::milliseconds(250);
 
-    constexpr auto kMaxFreshJrAge = std::chrono::milliseconds(250);
-    const auto schedulingMode = 
-        timeSync_.schedulingMode(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(kMaxFreshJrAge));
+    const bool jrAvailable = timeSync_.hasJrClock();
+
+    const bool jrFresh =
+        jrAvailable &&
+        timeSync_.hasFreshJrClock(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                kMaxFreshJrAge));
+
     const auto jrAge = timeSync_.jrSampleAge();
 
-    if (timeSync_.hasJrClock() && 
-        schedulingMode == TimeSync::SchedulingMode::Anchor) {
-        std::cerr << "[ReceiveScheduler] JR clock stale. Falling back to anchor scheduling. "
-            << "jrSampleAgeNs=" << jrAge.count()
-            << " maxFreshJrAgeNs="
-            << std::chrono::duration_cast<std::chrono::nanoseconds>(kMaxFreshJrAge).count()
-            << std::endl;
-    }
+    const char* schedulingModeText =
+        !jrAvailable ? "initial-anchor"
+                     : (jrFresh ? "jr-tracking" : "jr-holdover");
 
-    const char* schedulingModeText = "none";
+    const auto candidatePlayAt =
+        timeSync_.computeServerDeadline(
+            schedulingTimestampNs,
+            std::chrono::nanoseconds(kDefaultJitterBufferNs));
 
-    switch (schedulingMode) {
-    case TimeSync::SchedulingMode::FreshJr: {
-        schedulingModeText = "fresh-jr";
-        const uint64_t extrapolatedJrClocks = timeSync_.extrapolate_ns();
-        jrOffsetNs = static_cast<int64_t>(event.serverTimestampNs) - static_cast<int64_t>(extrapolatedJrClocks);
+    auto playAt = candidatePlayAt;
 
-        playAt = timeSync_.extrapolate_ns(jrOffsetNs + kDefaultJitterBufferNs);
+    int64_t mappingCorrectionNs = 0;
+    int64_t mappingResidualNs = 0;
 
-        break;
-    }
+    if (event.hasSourceTiming) {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-    case TimeSync::SchedulingMode::Anchor:
-    schedulingModeText = "anchor";
-    playAt = timeSync_.computePlayTime(event.serverTimestampNs);
+        auto& state = sourceTiming_[event.sourceSsrc];
 
-        break;
+        if (state.deadlineValid &&
+            schedulingTimestampNs >=
+                state.lastDeadlineServerTimestampNs) {
 
-    case TimeSync::SchedulingMode::None:
-        schedulingModeText = "none";
-        playAt = std::chrono::steady_clock::now() + std::chrono::nanoseconds(kDefaultJitterBufferNs);
-        std::cerr << "[ReceiveScheduler] No valid timing model available. " 
-        << "Using immediate local fallback scheduling. " 
-        << std::endl;
+            const uint64_t sourceDeltaNs =
+                schedulingTimestampNs -
+                state.lastDeadlineServerTimestampNs;
 
-        break;
+            const auto predictedPlayAt =
+                state.lastDeadline +
+                std::chrono::nanoseconds(
+                    static_cast<int64_t>(sourceDeltaNs));
+
+            const int64_t requestedCorrectionNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    candidatePlayAt - predictedPlayAt).count();
+
+            // Experimental mapping-slew limit: 0.1% of source elapsed time.
+            // This is not a measured or transmitted clock-drift value.
+            const int64_t maxCorrectionNs =
+                static_cast<int64_t>(sourceDeltaNs / 1000);
+
+            mappingCorrectionNs =
+                std::clamp(
+                    requestedCorrectionNs,
+                    -maxCorrectionNs,
+                    maxCorrectionNs);
+
+            playAt =
+                predictedPlayAt +
+                std::chrono::nanoseconds(mappingCorrectionNs);
+
+            mappingResidualNs =
+                requestedCorrectionNs - mappingCorrectionNs;
+        }
+
+        state.deadlineValid = true;
+        state.lastDeadlineServerTimestampNs = schedulingTimestampNs;
+        state.lastDeadline = playAt;
     }
 
     const auto estimatedWaitNs = 
         std::chrono::duration_cast<std::chrono::nanoseconds>(playAt - event.arrivalLocalTime).count();
+
+    const bool isSingleF8 =
+        event.midiMessage.size() == 1 &&
+        event.midiMessage[0] == 0xF8;
+
+    if (isSingleF8 &&
+        ClientLog::enabled(ClientLog::Tag::Schedule)) {
+        const auto arrivalNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                event.arrivalLocalTime.time_since_epoch()).count();
+
+        const auto playAtNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                playAt.time_since_epoch()).count();
+
+        std::cerr
+            << "[SCHED F8]"
+            << " hasSourceTiming=" << event.hasSourceTiming
+            << " ssrc=" << event.sourceSsrc
+            << " rtpSeq=" << event.sourceSequence
+            << " rtpTs=" << event.sourceTimestampTicks
+            << " outerSeq=" << event.sequence
+            << " outerServerNs=" << event.serverTimestampNs
+            << " mappedServerNs=" << schedulingTimestampNs
+            << " arrivalLocalNs=" << arrivalNs
+            << " mode=" << schedulingModeText
+            << " jrAgeNs=" << jrAge.count()
+            << " mappingCorrectionNs=" << mappingCorrectionNs
+            << " mappingResidualNs=" << mappingResidualNs
+            << " playAtLocalNs=" << playAtNs
+            << " arrivalToDeadlineNs=" << estimatedWaitNs
+            << '\n';
+    }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -184,18 +316,27 @@ void ReceiveScheduler::enqueue(const TimedMidiEvent& event) {
             snap.running,
             snap.hasSongPosition,
             snap.pulseCount,
-            snap.songPositionBeats
-        });
+            snap.songPositionBeats,
 
-        std::cerr << "[ReceiveScheduler] Enqueued seq=" << event.sequence
-                  << " schedulingMode=" << schedulingModeText
-                  << " jrOffsetNs=" << jrOffsetNs
-                  << " estimatedWaitNs=" << estimatedWaitNs
-                  << " jrSampleAgeNs=" << jrAge.count()
-                  << " transportRunning=" << (snap.running ? "yes" : "no")
-                  << " pulseCount=" << snap.pulseCount
-                  << " queueDepth=" << queue_.size() 
-                  << std::endl;
+            // Preserve inner RTP identity for matching SCHED and OUT traces.
+            event.hasSourceTiming,
+            event.sourceSsrc,
+            event.sourceSequence,
+            event.sourceTimestampTicks
+        });
+        
+        if (ClientLog::enabled(ClientLog::Tag::Verbose)) {
+            std::cerr << "[ReceiveScheduler] Enqueued seq=" << event.sequence
+                      << " schedulingMode=" << schedulingModeText
+                      << " mappingCorrectionNs=" << mappingCorrectionNs
+                      << " mappingResidualNs=" << mappingResidualNs
+                      << " estimatedWaitNs=" << estimatedWaitNs
+                      << " jrSampleAgeNs=" << jrAge.count()
+                      << " transportRunning=" << (snap.running ? "yes" : "no")
+                      << " pulseCount=" << snap.pulseCount
+                      << " queueDepth=" << queue_.size() 
+                      << std::endl;
+        }
     }
 
     cv_.notify_one();
@@ -216,46 +357,69 @@ void ReceiveScheduler::workerLoop() {
 
         while (running_.load() && !queue_.empty()) {
             const auto next = queue_.top();
-            const auto now = std::chrono::steady_clock::now();
 
-        if (next.playAt > now) {
-            cv_.wait_until(lock, next.playAt, [this, &next] {
-                if (!running_.load() || queue_.empty()) {
-                    return true;
-                }
+            const auto dispatchAt =
+                next.playAt - outputLead_;
 
-                const auto& top = queue_.top();
-                if (top.sequence < next.sequence) {
-                    return true;
-                }
+            const auto now =
+                std::chrono::steady_clock::now();
 
-                return false;
-            });
-            continue;
-        }
+            if (now < dispatchAt) {
+                cv_.wait_until(
+                    lock,
+                    dispatchAt,
+                    [this, &next] {
+                        if (!running_.load() || queue_.empty()) {
+                            return true;
+                        }
+
+                        const auto& top = queue_.top();
+
+                        if (top.playAt != next.playAt) {
+                            return top.playAt < next.playAt;
+                        }
+
+                        return top.sequence < next.sequence;
+                    });
+
+                continue;
+            }
 
             queue_.pop();
+
             auto callback = outputCallback_;
             const auto snap = clockState_.snapshot();
 
             if (!shouldReleaseEvent(next, snap)) {
-                std::cerr << "[ReceiveScheduler] Dropping seq=" << next.sequence
-                          << " at release. transportRunning=" << (snap.running ? "yes" : "no")
-                          << " pulseCount=" << snap.pulseCount
-                          << " remainingQueueDepth=" << queue_.size() << std::endl;
+                std::cerr
+                    << "[ReceiveScheduler] Dropping seq="
+                    << next.sequence
+                    << " at release. transportRunning="
+                    << (snap.running ? "yes" : "no")
+                    << " pulseCount=" << snap.pulseCount
+                    << " remainingQueueDepth=" << queue_.size()
+                    << std::endl;
+
                 continue;
             }
 
-            std::cerr << "[ReceiveScheduler] Releasing seq=" << next.sequence
-                      << " remainingQueueDepth=" << queue_.size()
-                      << " pulseCount=" << snap.pulseCount << std::endl;
+            if (ClientLog::enabled(ClientLog::Tag::Verbose)) {
+                std::cerr
+                    << "[ReceiveScheduler] Releasing seq="
+                    << next.sequence
+                    << " remainingQueueDepth=" << queue_.size()
+                    << " pulseCount=" << snap.pulseCount
+                    << std::endl;
+            }
 
             lock.unlock();
 
             if (callback) {
                 callback(next);
             } else {
-                std::cerr << "[ReceiveScheduler] No output callback registered." << std::endl;
+                std::cerr
+                    << "[ReceiveScheduler] No output callback registered."
+                    << std::endl;
             }
 
             lock.lock();

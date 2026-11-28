@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <deque>
+#include <cstddef>
 
 class TimeSync {
 public:
@@ -31,6 +33,8 @@ public:
     bool hasJrClock() const;
     bool hasFreshJrClock(std::chrono::nanoseconds maxAge) const;
     Snapshot snapshot() const;
+    static constexpr std::size_t kJrOffsetWindowSamples = 16;
+    std::size_t jrWindowSamples() const;
     std::chrono::nanoseconds jrSampleAge() const;
     SchedulingMode schedulingMode(std::chrono::nanoseconds maxFreshJrAge) const;
 
@@ -38,6 +42,9 @@ public:
     uint64_t extrapolate_ns() const;
     std::chrono::steady_clock::time_point extrapolate_ns(int64_t offsetNs) const;
     std::chrono::steady_clock::time_point computePlayTime(uint64_t serverTimestampNs);
+    std::chrono::steady_clock::time_point computeServerDeadline(
+        uint64_t serverTimestampNs,
+        std::chrono::nanoseconds buffer);
 
 private:
     mutable std::mutex mutex_;
@@ -52,9 +59,13 @@ private:
     int32_t jrFreqPpm_;
     std::chrono::steady_clock::time_point jrLocalArrival_;
 
+    // Local deadline correction for transition from fallback to server clock.
+    long double clockTransitionCorrectionNs_ = 0.0L;
+
     bool jrFilterInitialized_;
     long double filteredJrServerClockNs_;
     std::chrono::steady_clock::time_point filteredJrLocalArrival_;
+    std::deque<int64_t> jrOffsetWindowNs_;
 };
 
 #endif // TIMESYNC_H

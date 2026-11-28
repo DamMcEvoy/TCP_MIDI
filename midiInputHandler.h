@@ -8,6 +8,7 @@ That keeps playout device I/O out of both the transport layer and the timing lay
 #ifndef MIDI_INPUT_HANDLER_H
 #define MIDI_INPUT_HANDLER_H
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -17,7 +18,9 @@ That keeps playout device I/O out of both the transport layer and the timing lay
 
 class MidiInputHandler {
 public:
-    using InputCallback = std::function<void(const libremidi::midi_bytes&)>;
+    using InputCallback = std::function<void(
+    const libremidi::midi_bytes&,
+    std::chrono::steady_clock::time_point)>;
     using MessageReceivedCallback = std::function<void(const std::string&)>;
 
     enum class ClockMessageType {

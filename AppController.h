@@ -14,7 +14,7 @@
 #include "receiveScheduler.h"
 #include "midiInputHandler.h"
 #include "midiOutputHandler.h"
-
+#include "rtpWrapper.h"
 #include "clockState.h" 
 
 class AppController {
@@ -30,6 +30,9 @@ public:
     bool connect();
     void disconnect();
     bool isConnected() const;
+    bool isReadyToStart() const;
+    
+    std::size_t jrWindowSamples() const;
 
     std::vector<std::string> getInputPortNames() const;
     std::vector<std::string> getOutputPortNames() const;
@@ -55,6 +58,8 @@ private:
 
     std::string serverIp_;
     int serverPort_;
+    
+    RtpWrapper::Wrapper rtpWrapper_;
 
     std::unique_ptr<TransportClient> transportClient_;
     std::unique_ptr<TimeSync> timeSync_;

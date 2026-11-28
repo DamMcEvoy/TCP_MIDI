@@ -1,8 +1,4 @@
-/* 
-
-*/
 #include "recoveryJournal.h"
-
 #include <cstring>
 
 namespace {

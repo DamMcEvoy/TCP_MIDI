@@ -2,13 +2,13 @@
 #define TRANSPORT_CLIENT_H
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-#include <condition_variable>
 
 #include <openssl/ssl.h>
 #include <libremidi/libremidi.hpp>
@@ -27,6 +27,7 @@ public:
     bool isConnected() const;
 
     bool sendMidiMessage(const libremidi::midi_bytes& midiMessage);
+    bool sendRtpPacket(const std::vector<unsigned char>& rtpPacket);
     void setReceiveCallback(ReceiveCallback callback);
 
     bool getClientId(std::string& outClientId) const;
